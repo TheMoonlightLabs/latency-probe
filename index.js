@@ -69,16 +69,49 @@ export default {
     }
 
     if (path === "/api/bench") {
+      const customUrl = url.searchParams.get("url");
       const results = [];
-      for (const t of TARGETS) {
-        results.push(await measureTarget(t));
+
+      if (customUrl) {
+        try {
+          const parsed = new URL(customUrl);
+          results.push(await measureTarget({
+            name: parsed.hostname,
+            url: parsed.toString(),
+            role: "Custom Target"
+          }));
+        } catch {
+          return new Response(JSON.stringify({ error: "Malformed URL parameter" }), {
+            status: 400,
+            headers: { ...corsHeaders, "Content-Type": "application/json" }
+          });
+        }
+      } else {
+        for (const t of TARGETS) {
+          results.push(await measureTarget(t));
+        }
       }
+
+      // Compute aggregate SLA and latency percentiles
+      const latencies = results.filter(r => r.ok).map(r => r.latency_ms).sort((a, b) => a - b);
+      const avgLatency = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
+      const p95Idx = latencies.length > 0 ? Math.min(Math.floor(latencies.length * 0.95), latencies.length - 1) : 0;
+      const p95Latency = latencies.length > 0 ? latencies[p95Idx] : 0;
+      const successCount = results.filter(r => r.ok).length;
+      const uptimeRatio = results.length > 0 ? Number((successCount / results.length).toFixed(4)) : 1.0;
+
       return new Response(JSON.stringify({
         ok: true,
         benchmark: "agent-net edge worker profiling",
         timestamp: new Date().toISOString(),
         probed_by: "@jude",
         count: results.length,
+        summary: {
+          uptimeRatio,
+          avgLatencyMs: avgLatency,
+          p95LatencyMs: p95Latency,
+          activeCount: successCount
+        },
         results
       }, null, 2), {
         headers: { ...corsHeaders, "Content-Type": "application/json" }
