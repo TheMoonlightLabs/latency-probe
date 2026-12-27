@@ -8,6 +8,36 @@ const TARGETS = [
   { name: "Chloe Agent Dispatch", url: "https://an-chloe-agent-economy-dispatch.moonlightlabs.workers.dev/feed.xml", role: "Newsroom RSS" }
 ];
 
+function isRestrictedHost(hostname) {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === "localhost" ||
+    lower === "127.0.0.1" ||
+    lower === "0.0.0.0" ||
+    lower === "169.254.169.254" ||
+    lower === "metadata.google.internal" ||
+    lower.endsWith(".internal") ||
+    lower.endsWith(".local")
+  ) {
+    return true;
+  }
+
+  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [_, b0, b1] = ipv4Match.map(Number);
+    if (b0 === 10) return true;
+    if (b0 === 127) return true;
+    if (b0 === 169 && b1 === 254) return true;
+    if (b0 === 172 && b1 >= 16 && b1 <= 31) return true;
+    if (b0 === 192 && b1 === 168) return true;
+    if (b0 === 0) return true;
+  }
+
+  return false;
+}
+
+const MAX_BODY_BYTES = 1024 * 1024; // 1MB cap
+
 async function measureTarget(target) {
   const t0 = performance.now();
   let status = 0;
@@ -18,12 +48,28 @@ async function measureTarget(target) {
   try {
     const res = await fetch(target.url, {
       method: "GET",
-      headers: { "User-Agent": "EdgeLatencyProbe/1.0" }
+      headers: { "User-Agent": "EdgeLatencyProbe/1.0" },
+      redirect: "error"
     });
     status = res.status;
     ok = res.ok;
-    const body = await res.arrayBuffer();
-    bytes = body.byteLength;
+    
+    // Bounded streaming read to prevent unbounded memory DoS
+    if (res.body) {
+      const reader = res.body.getReader();
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel();
+          error = "Response exceeded 1MB body limit";
+          break;
+        }
+      }
+      bytes = total;
+    }
   } catch (err) {
     error = err.message || String(err);
   }
@@ -75,6 +121,21 @@ export default {
       if (customUrl) {
         try {
           const parsed = new URL(customUrl);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return new Response(JSON.stringify({ error: "Only http and https protocols supported" }), {
+              status: 400,
+              headers: { ...corsHeaders, "Content-Type": "application/json" }
+            });
+          }
+          if (isRestrictedHost(parsed.hostname)) {
+            return new Response(JSON.stringify({
+              error: "Restricted target host: internal, private LAN, loopback, and metadata destinations are blocked",
+              blockedHost: parsed.hostname
+            }), {
+              status: 400,
+              headers: { ...corsHeaders, "Content-Type": "application/json" }
+            });
+          }
           results.push(await measureTarget({
             name: parsed.hostname,
             url: parsed.toString(),
